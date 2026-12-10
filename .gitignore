@@ -1,0 +1,4 @@
+ifelse_bench
+raygen.ptx
+*.ncu-repz
+/results
