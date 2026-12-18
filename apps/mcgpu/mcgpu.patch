@@ -1,0 +1,935 @@
+diff --git a/MC-GPU_kernel_v1.5b.cu b/MC-GPU_track_v1.5b.cu
+similarity index 83%
+copy from MC-GPU_kernel_v1.5b.cu
+copy to MC-GPU_track_v1.5b.cu
+index e819a41..2ccaf5c 100644
+--- a/MC-GPU_kernel_v1.5b.cu
++++ b/MC-GPU_track_v1.5b.cu
+@@ -9,6 +9,29 @@
+ //!  The physics models for Rayleigh and Compton scattering are translated from the Fortran
+ //!  code in PENELOPE 2006.
+ //
++//        ** MODIFIED VERSION **
++//
++// This file is derived from MC-GPU_kernel_v1.5b.cu of MC-GPU v1.5b
++// (https://github.com/DIDSR/VICTRE_MCGPU, revision 30b5e66cf5471101c6d584b5d1dbb11b9c242703)
++// and has been modified: the body of the kernel track_particles is the device function
++// track_particles_thread, which receives the number of its thread and a pointer to a
++// structure mcgpu_params (mcgpu_params.h) with the data that the kernel read from its
++// arguments, from constant memory and from shared memory. The function can therefore be
++// called from a CUDA kernel and from an OptiX ray generation program. The sampling
++// algorithms, the arithmetic and the order of the random numbers are those of the original.
++// A file that includes this one may define the macros MCGPU_REORDER_SOURCE(),
++// MCGPU_REORDER_WOODCOCK(delta_events), MCGPU_REORDER_INTERACTION(interaction, history) and
++// MCGPU_REORDER_ESCAPE(history) to have a statement executed at four places of the tracking
++// function where an OptiX build can regroup the threads; the places are marked "Regrouping
++// point" below. The argument "history" is the number of histories that the thread has not
++// finished yet. Without the macros the code is that of the original.
++// With the macro MCGPU_BRANCH_PROGRAMS(branch, position, direction, energy, seed, index,
++// mfp_Woodcock, material_old, scatter_state, material0, voxel_coord) defined, the function
++// does not contain the branch on what happens to an x ray after the Woodcock loop: it passes
++// the number of the branch (0 Compton, 1 Rayleigh, 2 photoelectric interaction, 3 outside the
++// voxels) and pointers to the track state to the macro, which has to do the work of that
++// branch. The four places are marked "Branch programs" below.
++//
+ //        ** DISCLAIMER **
+ //
+ // This software and documentation (the "Software") were developed at the Food and
+@@ -54,51 +77,28 @@
+ #define BLOCKING_LAYER_BOTTOM 0.0000f  // [cm] Thickness layer further from source. Example: 0.0008f for a 8 micron layer (0.0 == no layer).  !!BLOCKING_LAYER!!
+ 
+ 
+-////////////////////////////////////////////////////////////////////////////////
+-//!  Initialize the image array, ie, set all pixels to zero
+-//!  Essentially, this function has the same effect as the command: 
+-//!   "cutilSafeCall(cudaMemcpy(image_device, image, image_bytes, cudaMemcpyHostToDevice))";
+-//!  
+-//!  CUDA performs some initialization work the first time a GPU kernel is called.
+-//!  Therefore, calling a short kernel before the real particle tracking is performed
+-//!  may improve the accuracy of the timing measurements in the relevant kernel.
+-//!  
+-//!       @param[in,out] image   Pointer to the image array.
+-//!       @param[in] pixels_per_image  Number of pixels in the image (ie, elements in the array).
+-////////////////////////////////////////////////////////////////////////////////
+-__global__ void init_image_array_GPU(unsigned long long int* image, int pixels_per_image)
+-{
+-  int my_pixel = threadIdx.x + blockIdx.x*blockDim.x;
+-  if (my_pixel < pixels_per_image)
+-  {
+-    // -- Set the current pixel to 0 and return, avoiding overflow when more threads than pixels are used:
+-    image[my_pixel] = (unsigned long long int)(0);    // Initialize non-scatter image
+-    my_pixel += pixels_per_image;                     //  (advance to next image)
+-    image[my_pixel] = (unsigned long long int)(0);    // Initialize Compton image
+-    my_pixel += pixels_per_image;                     //  (advance to next image)
+-    image[my_pixel] = (unsigned long long int)(0);    // Initialize Rayleigh image
+-    my_pixel += pixels_per_image;                     //  (advance to next image)
+-    image[my_pixel] = (unsigned long long int)(0);    // Initialize multi-scatter image
+-  }
+-}
+-
+-// ////////////////////////////////////////////////////////////////////////////////
+-// //!  Initialize the dose deposition array, ie, set all voxel doses to zero
+-// //!  
+-// //!       @param[in,out] dose   Pointer to the dose mean and sigma arrays.
+-// //!       @param[in] num_voxels_dose  Number of voxels in the dose ROI (ie, elements in the arrays).
+-// ////////////////////////////////////////////////////////////////////////////////
+-// __global__
+-// void init_dose_array_GPU(ulonglong2* voxels_Edep, int num_voxels_dose)
+-// {  
+-//   int my_voxel = threadIdx.x + blockIdx.x*blockDim.x;
+-//   register ulonglong2 ulonglong2_zero;
+-//   ulonglong2_zero.x = ulonglong2_zero.y = (unsigned long long int) 0;
+-//   if (my_voxel < num_voxels_dose)
+-//   {
+-//     dose[my_voxel] = ulonglong2_zero;    // Set the current voxel to (0,0) and return, avoiding overflow
+-//   }
+-// }
++// -- Declaration of the device functions defined in this file:
++__device__ inline void track_particles_thread(int thread_number, struct mcgpu_params* par);
++__device__ inline void tally_image(float* energy, float3* position, float3* direction, signed char* scatter_state, unsigned long long int* image, struct source_struct* source_data_SHARED, struct detector_struct* detector_data_SHARED, int2* seed);
++__device__ inline void source(float3* position, float3* direction, float* energy, int2* seed, unsigned int* absvox, struct source_struct* source_data_SHARED, struct detector_struct* detector_data_SHARED, struct mcgpu_params* par);
++__device__ inline void move_to_bbox(float3* position, float3* direction, unsigned int* intersection_flag, struct mcgpu_params* par);
++__device__ inline void init_PRNG(int history_batch, int histories_per_thread, int seed_input, int2* seed);
++__host__ __device__ inline int abMODm(int m, int a, int s);
++__device__ inline float ranecu(int2* seed);
++__device__ inline double ranecu_double(int2* seed);
++__device__ inline unsigned int locate_voxel(float3 position, short3* voxel_coord, struct mcgpu_params* par);
++__device__ inline void rotate_double(float3* direction, double cos_theta, double phi);
++__device__ inline void GRAa(float *energy, double *costh_Rayleigh, int *mat, float *pmax_current, int2 *seed, struct rayleigh_struct* cgra);
++__device__ inline void GCOa(float *energy, double *costh_Compton, int *mat, int2 *seed, struct compton_struct* cgco_SHARED);
++__device__ inline void tally_voxel_energy_deposition(float* Edep, short3* voxel_coord, ulonglong2* dose, struct mcgpu_params* par);
++__device__ inline void tally_materials_dose(float* Edep, int* material, ulonglong2* materials_dose);
++__device__ inline float sample_gausspdf_below2sigma(int2 *seed);
++__device__ inline void gausspdf(float *g1, float *g2, int2 *seed);
++__device__ __host__ inline void rotate_around_axis_Rodrigues(float *angle, float3 *w, float3 *p);
++__device__ __host__ inline void rotate_2vectors_around_axis_Rodrigues(float *angle, float3 *w, float3 *p, float3 *v);
++__device__ __host__ inline void apply_rotation(float3 *v, float *m);
++__device__ inline float antiscatter_grid_transmission_prob(float3* position, float3* direction, struct detector_struct* detector_data);
++__device__ int find_material_bitree(const float3* position, char* bitree, const int bitree_root_index, short3* voxel_coord, struct mcgpu_params* par);
+ 
+ 
+  
+@@ -107,41 +107,29 @@ __global__ void init_image_array_GPU(unsigned long long int* image, int pixels_p
+ //!  Secondary electrons are not simulated (in photoelectric and Compton 
+ //!  events the energy is locally deposited).
+ //!
+-//!  The following global variables, in  the GPU __constant__ memory are used:
+-//!           voxel_data_CONST, 
+-//!           source_energy_data_CONST
+-//!           mfp_table_data_CONST.
+-//!           density_LUT_CONST
++//!  The function simulates the histories of one GPU thread. The data that the kernel
++//!  track_particles of the original code received as arguments, read from the GPU
++//!  __constant__ memory (voxel_data_CONST, source_energy_data_CONST, mfp_table_data_CONST,
++//!  density_LUT_CONST, dose_ROI_*_CONST) or copied to __shared__ memory (Compton table,
++//!  source and detector of the current projection) are members of the structure "par".
+ //!
+-//!       @param[in] history_batch  Particle batch number (only used in the CPU version when CUDA is disabled!, the GPU uses the built-in variable threadIdx)
+-//!       @param[in] num_p  Projection number in the CT simulation. This variable defines a specific angle and the corresponding source and detector will be used.
+-//!       @param[in] histories_per_thread   Number of histories to simulate for each call to this function (ie, for GPU thread).
+-//!       @param[in] seed_input   Random number generator seed (the same seed is used to initialize the two MLCGs of RANECU).
+-//!       @param[in] voxel_mat_dens   Pointer to the voxel densities and material vector (the voxelized geometry), stored in GPU glbal memory.
+-//!       @param[in] mfp_Woodcock_table    Two parameter table for the linear interpolation of the Woodcock mean free path (MFP) (stored in GPU global memory).
+-//!       @param[in] mfp_table_a   First element for the linear interpolation of the interaction mean free paths (stored in GPU global memory).
+-//!       @param[in] mfp_table_b   Second element for the linear interpolation of the interaction mean free paths (stored in GPU global memory).
+-//!       @param[in] rayleigh_table   Pointer to the table with the data required by the Rayleigh interaction sampling, stored in GPU global memory.
+-//!       @param[in] compton_table   Pointer to the table with the data required by the Compton interaction sampling, stored in GPU global memory.
+-//!       @param[in,out] image   Pointer to the image vector in the GPU global memory.
+-//!       @param[in,out] dose   Pointer to the array containing the 3D voxel dose (and its uncertainty) in the GPU global memory.
++//!       @param[in] thread_number  Number of the GPU thread (the value "threadIdx.x + blockIdx.x*blockDim.x" of the original kernel); selects the sequence of random numbers.
++//!       @param[in] par  Simulation parameters and pointers to the data in the GPU global memory (structure mcgpu_params).
++//!       @param[in] par->histories_per_thread   Number of histories to simulate for each call to this function (ie, for GPU thread).
++//!       @param[in] par->seed_input   Random number generator seed (the same seed is used to initialize the two MLCGs of RANECU).
++//!       @param[in] par->voxel_mat_dens   Pointer to the voxel densities and material vector (the voxelized geometry), stored in GPU glbal memory.
++//!       @param[in] par->mfp_Woodcock_table    Two parameter table for the linear interpolation of the Woodcock mean free path (MFP) (stored in GPU global memory).
++//!       @param[in] par->mfp_table_a   First element for the linear interpolation of the interaction mean free paths (stored in GPU global memory).
++//!       @param[in] par->mfp_table_b   Second element for the linear interpolation of the interaction mean free paths (stored in GPU global memory).
++//!       @param[in] par->rayleigh_table   Pointer to the table with the data required by the Rayleigh interaction sampling, stored in GPU global memory.
++//!       @param[in] par->compton_table   Table with the data required by the Compton interaction sampling.
++//!       @param[in,out] par->image   Pointer to the image vector in the GPU global memory.
++//!       @param[in,out] par->voxels_Edep   Pointer to the array containing the 3D voxel dose (and its uncertainty) in the GPU global memory.
+ ////////////////////////////////////////////////////////////////////////////////
+-__global__ void track_particles(int histories_per_thread,
+-                                short int num_p,                       // For a CT simulation: allocate space for up to MAX_NUM_PROJECTIONS projections.
+-                                int* seed_input_device,                // Random seed read from global memory; secuence continued for successive projections in same GPU.   !!DBTv1.4!!
+-                                unsigned long long int* image,
+-                                ulonglong2* voxels_Edep,
+-                                int* voxel_mat_dens,                   //!!bitree!! Using "int" to be store the index to the bitree table       //!!FixedDensity_DBT!! Allocating "voxel_mat_dens" as "char" instead of "float2"
+-                                char* bitree,                          //!!bitree!! Array with the bitrees for every non-uniform coarse voxel
+-                                float2* mfp_Woodcock_table,
+-                                float3* mfp_table_a,
+-                                float3* mfp_table_b,
+-                                struct rayleigh_struct* rayleigh_table,
+-                                struct compton_struct* compton_table,
+-                                struct detector_struct* detector_data_array,
+-                                struct source_struct* source_data_array, 
+-                                ulonglong2* materials_dose)
++__device__ inline void track_particles_thread(int thread_number, struct mcgpu_params* par)
+ {
++  int histories_per_thread = par->histories_per_thread;
++
+   // -- Declare the track state variables:
+   float3 position, direction;
+   float energy, step, prob, randno, mfp_density, mfp_Woodcock;
+@@ -152,27 +140,8 @@ __global__ void track_particles(int histories_per_thread,
+       material_old;     // Flag to mark a material or energy change
+   signed char scatter_state;    // Flag for scatter images: scatter_state=0 for non-scattered, =1 for Compton, =2 for Rayleigh, and =3 for multiple scatter.
+ 
+-  // -- Store the Compton table in shared memory from global memory:
+-  //    For Compton and Rayleigh the access to memory is not coherent and the caching capability do not speeds up the accesses, they actually slows down the acces to other data.
+-  __shared__  struct compton_struct cgco_SHARED;
+-  __shared__  struct detector_struct detector_data_SHARED;
+-  __shared__  struct source_struct source_data_SHARED;
+-
+-      if (0==threadIdx.x)  // First GPU thread copies the variables to shared memory
+-  {
+-
+-    // -Copy the current source, detector data from global to shared memory for fast access:
+-    source_data_SHARED    = source_data_array[num_p];
+-    detector_data_SHARED  = detector_data_array[num_p];    // Copy the long array to a single instance in shared memory for the current projection
+-
+-    // -Copy the compton data to shared memory:
+-    cgco_SHARED = *compton_table;
+-    
+-  }
+-  __syncthreads();     // Make sure all threads will see the initialized shared variable  
+-
+   // -- Initialize the RANECU generator in a position far away from the previous history:
+-  init_PRNG((threadIdx.x + blockIdx.x*blockDim.x), histories_per_thread, *seed_input_device, &seed);   // Using a 1D block. Random seed read from global memory.  !!DBTv1.4!!
++  init_PRNG(thread_number, histories_per_thread, par->seed_input, &seed);   // Random seed of the current projection.  !!DBTv1.4!!
+   
+   // -- Loop for the "histories_per_thread" particles in the current history_batch:
+ 
+@@ -183,18 +152,18 @@ __global__ void track_particles(int histories_per_thread,
+     unsigned int absvox = 1;
+ 
+     // -- Call the source function to get a primary x ray:
+-    source(&position, &direction, &energy, &seed, &absvox, &source_data_SHARED, &detector_data_SHARED);
++    source(&position, &direction, &energy, &seed, &absvox, &par->source_data, &par->detector_data, par);
+     
+     scatter_state = (signed char)0;     // Reset previous scatter state: new non-scattered particle loaded
+ 
+     // -- Find the current energy bin by truncation (this could be pre-calculated for a monoenergetic beam):    
+     //    The initialization host code made sure that the sampled energy will always be within the tabulated energies (index never negative or too large).
+-    index = __float2int_rd((energy-mfp_table_data_CONST.e0)*mfp_table_data_CONST.ide);  // Using CUDA function to convert float to integer rounding down (towards minus infinite)
++    index = __float2int_rd((energy-par->mfp_table_data.e0)*par->mfp_table_data.ide);  // Using CUDA function to convert float to integer rounding down (towards minus infinite)
+ 
+   
+     // -- Get the minimum mfp at the current energy using linear interpolation (Woodcock tracking):      
+     {
+-      float2 mfp_Woodcock_read = mfp_Woodcock_table[index];   // Read the 2 parameters for the linear interpolation in a single read from global memory
++      float2 mfp_Woodcock_read = par->mfp_Woodcock_table[index];   // Read the 2 parameters for the linear interpolation in a single read from global memory
+       mfp_Woodcock = mfp_Woodcock_read.x + energy * mfp_Woodcock_read.y;   // Interpolated minimum MFP          
+     }
+ 
+@@ -202,19 +171,34 @@ __global__ void track_particles(int histories_per_thread,
+     // -- Reset previous material to force a recalculation of the MFPs (negative materials are not allowed in the voxels):
+     material_old  = -1;
+ 
++#ifdef MCGPU_REORDER_SOURCE
++    if (absvox!=FLAG_OUTSIDE_VOXELS)
++    {
++      MCGPU_REORDER_SOURCE();    // Regrouping point: the new x ray enters the voxels.
++    }
++#endif
++
+     // *** X-ray interaction loop:
+     for(;;)
+     {
+       
++#ifndef MCGPU_BRANCH_PROGRAMS   // (Branch programs: an x ray outside the voxels stays in the loop until its branch below.)
+       if (absvox==FLAG_OUTSIDE_VOXELS)
+           break;    // -- Primary particle was not pointing to the voxel region! (but may still be detected after moving in vacuum in a straight line).      
++#endif
+ 
+ 
+       // *** Virtual interaction loop:  // New loop structure in MC-GPU_v1.3: simulate all virtual events before sampling Compton & Rayleigh: 
+       
+ //       float2 matdens;
+       short3 voxel_coord;    // Variable used only by DOSE TALLY
++#ifdef MCGPU_REORDER_WOODCOCK
++      int delta_events = 0;  // Consecutive delta (virtual) events of the loop below
++#endif
+ 
++#ifdef MCGPU_BRANCH_PROGRAMS
++      if (absvox!=FLAG_OUTSIDE_VOXELS)    // -- Branch programs: an x ray that did not enter the voxels skips the virtual interaction loop.
++#endif
+       do
+       {     
+ 
+@@ -226,7 +210,7 @@ __global__ void track_particles(int histories_per_thread,
+ 
+  
+         // -- Locate the new particle in the voxel geometry:      
+-        absvox = locate_voxel(position, &voxel_coord);   // Get the voxel number at the current position and the voxel coordinates (used to check if inside the dose ROI in DOSE TALLY).
++        absvox = locate_voxel(position, &voxel_coord, par);   // Get the voxel number at the current position and the voxel coordinates (used to check if inside the dose ROI in DOSE TALLY).
+         if (absvox==FLAG_OUTSIDE_VOXELS)
+           break;    // -- Particle escaped the voxel region! ("index" is still >0 at this moment)
+           
+@@ -234,32 +218,60 @@ __global__ void track_particles(int histories_per_thread,
+               //         material0 = (int)(matdens.x - 1);   // Set the current material by truncation, and set 1st material to value '0'.
+ 
+         //!!FixedDensity_DBT!! Allocating "voxel_mat_dens" as "char" instead of "float2". Density taken from function "density_LUT". First material number == 0
+-        material0 = (int)voxel_mat_dens[absvox];     // Get the voxel material and density in a single read from global memory (first material==0) 
++        material0 = (int)par->voxel_mat_dens[absvox];     // Get the voxel material and density in a single read from global memory (first material==0) 
+ 
+         if (material0<0)
+         {
+           // -- Non-uniform low resolution voxel: find material at current location searching the original high resolution geometry using the corresponding binary tree:
+-          material0 = find_material_bitree(&position, bitree, -material0, &voxel_coord);    // !!bitree!!         
++          material0 = find_material_bitree(&position, par->bitree, -material0, &voxel_coord, par);    // !!bitree!!         
+         }
+         
+         // -- Get the data for the linear interpolation of the interaction MFPs, in case the energy or material have changed:
+         if (material0 != material_old)
+         {
+-          mfp_table_read_a = mfp_table_a[index*(MAX_MATERIALS)+material0];
+-          mfp_table_read_b = mfp_table_b[index*(MAX_MATERIALS)+material0];
++          mfp_table_read_a = par->mfp_table_a[index*(MAX_MATERIALS)+material0];
++          mfp_table_read_b = par->mfp_table_b[index*(MAX_MATERIALS)+material0];
+           material_old = material0;                                              // Store the new material
+         }
+         
+         // *** Apply Woodcock tracking:
+ 
+-        mfp_density = mfp_Woodcock * density_LUT_CONST[material0];      //!!FixedDensity_DBT!! Density taken from constant memory array "density_LUT_CONST"; Old: mfp_density=mfp_Woodcock*matdens.y;
++        mfp_density = mfp_Woodcock * par->density_LUT[material0];      //!!FixedDensity_DBT!! Density taken from constant memory array "par->density_LUT"; Old: mfp_density=mfp_Woodcock*matdens.y;
+         
+         // -- Calculate probability of delta scattering, using the total mean free path for the current material and energy (linear interpolation):
+         prob = 1.0f - mfp_density * (mfp_table_read_a.x + energy * mfp_table_read_b.x);
+         randno = ranecu(&seed);    // Sample uniform PRN
++#ifdef MCGPU_REORDER_WOODCOCK
++        if (randno<prob)
++        {
++          // -- Regrouping point: delta event, the x ray continues its flight.
++          delta_events++;
++          MCGPU_REORDER_WOODCOCK(delta_events);
++        }
++#endif
+       }
+       while (randno<prob);   // [Iterate if there is a delta scattering event]
+ 
++#ifdef MCGPU_BRANCH_PROGRAMS
++      {
++        // -- Branch programs: the code that the macro runs does what the rest of this loop and the image tally after it do in the
++        //    other builds. Branch 3 is an x ray outside the voxels (it escaped or never entered them), branches 0 to 2 are the kind
++        //    of real interaction that the two comparisons of the other builds select (0 Compton, 1 Rayleigh, 2 photoelectric); the
++        //    second cumulative probability is the value that the Rayleigh check computes from the same operands.
++        unsigned int branch = 3u;
++        if (absvox!=FLAG_OUTSIDE_VOXELS)
++        {
++          prob += mfp_density * (mfp_table_read_a.y + energy * mfp_table_read_b.y);    // Interpolate total Compton MFP ('y' component)
++          float prob_Rayleigh = prob + mfp_density * (mfp_table_read_a.z + energy * mfp_table_read_b.z);
++          branch = (randno<prob) ? 0u : ((randno<prob_Rayleigh) ? 1u : 2u);
++        }
++        MCGPU_BRANCH_PROGRAMS(branch, &position, &direction, &energy, &seed, &index, &mfp_Woodcock, &material_old, &scatter_state, &material0, &voxel_coord);
++
++        // -- The history ends when the x ray is outside the voxels or was absorbed (negative "index"):
++        if (branch==3u || index<0)
++          break;
++      }
++#else
+       if (absvox==FLAG_OUTSIDE_VOXELS)
+         break;    // -- Particle escaped the voxel region! Break the interaction loop to call tally image.
+ 
+@@ -269,6 +281,14 @@ __global__ void track_particles(int histories_per_thread,
+       // -- Real event takes place! Check the kind of event and sample the effects of the interaction:
+       
+       prob += mfp_density * (mfp_table_read_a.y + energy * mfp_table_read_b.y);    // Interpolate total Compton MFP ('y' component)
++#ifdef MCGPU_REORDER_INTERACTION
++      {
++        // -- Regrouping point: the kind of interaction that the two comparisons below will select (0 Compton, 1 Rayleigh, 2 photoelectric).
++        //    The second cumulative probability is the value that the Rayleigh check computes again from the same operands.
++        float prob_Rayleigh = prob + mfp_density * (mfp_table_read_a.z + energy * mfp_table_read_b.z);
++        MCGPU_REORDER_INTERACTION( (randno<prob) ? 0u : ((randno<prob_Rayleigh) ? 1u : 2u), histories_per_thread );
++      }
++#endif
+       if (randno<prob)   // [Checking Compton scattering]
+       {
+         // *** Compton interaction:
+@@ -277,18 +297,18 @@ __global__ void track_particles(int histories_per_thread,
+         double costh_Compton;
+         randno = energy;     // Save temporal copy of the particle energy (variable randno not necessary until next sampling). DOSE TALLY
+         
+-        GCOa(&energy, &costh_Compton, &material0, &seed, &cgco_SHARED);
++        GCOa(&energy, &costh_Compton, &material0, &seed, &par->compton_table);
+         rotate_double(&direction, costh_Compton, /*phi=2*pi*PRN=*/ 6.28318530717958647693*ranecu_double(&seed));
+ 
+         randno = energy - randno;   // Save temporal copy of the negative of the energy lost in the interaction.  DOSE TALLY
+ 
+         // -- Find the new energy interval:
+-        index = __float2int_rd((energy-mfp_table_data_CONST.e0)*mfp_table_data_CONST.ide);  // Using CUDA function to convert float to integer rounding down (towards minus infinite)
++        index = __float2int_rd((energy-par->mfp_table_data.e0)*par->mfp_table_data.ide);  // Using CUDA function to convert float to integer rounding down (towards minus infinite)
+         
+         if (index>-1)  // 'index' will be negative only when the energy is below the tabulated minimum energy: particle will be then absorbed (rejected) after tallying the dose.
+         {          
+           // -- Get the Woodcock MFP for the new energy (energy above minimum cutoff):
+-          float2 mfp_Woodcock_read = mfp_Woodcock_table[index];   // Read the 2 parameters for the linear interpolation in a single read from global memory
++          float2 mfp_Woodcock_read = par->mfp_Woodcock_table[index];   // Read the 2 parameters for the linear interpolation in a single read from global memory
+           mfp_Woodcock = mfp_Woodcock_read.x + energy * mfp_Woodcock_read.y;   // Interpolated minimum MFP
+ 
+           material_old = -2;    // Set an impossible material to force an update of the MFPs data for the nex energy interval
+@@ -310,9 +330,9 @@ __global__ void track_particles(int histories_per_thread,
+ 
+           //  -- Sample angular deflection:
+           double costh_Rayleigh;
+-          float pmax_current = rayleigh_table->pmax[(index+1)*MAX_MATERIALS+material0];   // Get max (ie, value for next bin?) cumul prob square form factor for Rayleigh sampling
++          float pmax_current = par->rayleigh_table->pmax[(index+1)*MAX_MATERIALS+material0];   // Get max (ie, value for next bin?) cumul prob square form factor for Rayleigh sampling
+ 
+-          GRAa(&energy, &costh_Rayleigh, &material0, &pmax_current, &seed, rayleigh_table);
++          GRAa(&energy, &costh_Rayleigh, &material0, &pmax_current, &seed, par->rayleigh_table);
+           rotate_double(&direction, costh_Rayleigh, /*phi=2*pi*PRN=*/ 6.28318530717958647693*ranecu_double(&seed));
+ 
+           // -- Update scatter state:
+@@ -336,43 +356,49 @@ __global__ void track_particles(int histories_per_thread,
+         float Edep = -1.0f*randno;   // If any energy was deposited, this variable will temporarily store the negative value of Edep.
+         
+         //  -- Tally the dose deposited in the current material, if enabled (ie, array allocated and not null):
+-        if (materials_dose!=NULL)
+-          tally_materials_dose(&Edep, &material0, materials_dose);    // !!tally_materials_dose!!
++        if (par->materials_dose!=NULL)
++          tally_materials_dose(&Edep, &material0, par->materials_dose);    // !!tally_materials_dose!!
+ 
+         //  -- Tally the energy deposited in the current voxel, if enabled (tally disabled when dose_ROI_x_max_CONST is negative). DOSE TALLY
+           
+             // Optional code to skip dose tally in air (material=0):  if (dose_ROI_x_max_CONST > -1 && 0!=material0)
+-        if (dose_ROI_x_max_CONST > -1)
+-          tally_voxel_energy_deposition(&Edep, &voxel_coord, voxels_Edep);
++        if (par->dose_ROI_x_max > -1)
++          tally_voxel_energy_deposition(&Edep, &voxel_coord, par->voxels_Edep, par);
+ 
+       }    
+ 
+       // -- Break interaction loop for particles that have been absorbed or with energy below the tabulated cutoff: particle is "absorbed" (ie, track discontinued).
+       if (index<0)
+         break;  
++#endif   // [MCGPU_BRANCH_PROGRAMS]
+       
+     }   // [Cycle the X-ray interaction loop]
+ 
++#ifndef MCGPU_BRANCH_PROGRAMS   // (Branch programs: branch 3 has tallied the image.)
+     if (index>-1)
+     {
+       // -- Particle escaped the voxels but was not absorbed, check if it will arrive at the detector and tally its energy:      
+-      tally_image(&energy, &position, &direction, &scatter_state, image, &source_data_SHARED, &detector_data_SHARED, &seed);
++#ifdef MCGPU_REORDER_ESCAPE
++      MCGPU_REORDER_ESCAPE(histories_per_thread);    // Regrouping point: the x ray left the voxels without being absorbed.
++#endif
++      tally_image(&energy, &position, &direction, &scatter_state, par->image, &par->source_data, &par->detector_data, &seed);
+ 
+     }
++#endif
+   }   // [Continue with a new history]
+ 
+   
+ 
+   // -- Store the final random seed used by the last thread in the grid to global memory in order to continue the random secuence in successive projections in same GPU without overlapping.                   !!DBTv1.4!!
+   //    Since I am only storing the 'x' component and using it to init both parts of the ranecu generator, the sequence will actually diverge, but I warranty that at least one MLCG will stay uncorrelated.   !!DeBuG!!
+-  if ( (blockIdx.x == (gridDim.x-1)) && (threadIdx.x == (blockDim.x-1)))
++  if (thread_number == (par->num_threads-1))
+   {
+-    *seed_input_device = seed.x;    // Store seed in GPU memory, but only for the thread with the largest id
++    *(par->seed_input_device) = seed.x;    // Store seed in GPU memory, but only for the thread with the largest id
+   }
+ 
+   
+   
+-}   // [All tracks simulated for this kernel call: return to CPU]
++}   // [All tracks simulated for this thread]
+ 
+ 
+ 
+@@ -402,18 +428,18 @@ __global__ void track_particles(int histories_per_thread,
+ //!       @param[in] voxel_coord   Voxel coordinates, needed to check if particle located inside the input region of interest (ROI)
+ //!       @param[out] voxels_Edep   ulonglong2 array containing the 3D voxel dose and dose^2 (ie, uncertainty) as unsigned integers scaled by SCALE_eV.
+ ////////////////////////////////////////////////////////////////////////////////
+-__device__ inline void tally_voxel_energy_deposition(float* Edep, short3* voxel_coord, ulonglong2* voxels_Edep)
++__device__ inline void tally_voxel_energy_deposition(float* Edep, short3* voxel_coord, ulonglong2* voxels_Edep, struct mcgpu_params* par)
+ { 
+-  if((voxel_coord->x < dose_ROI_x_min_CONST) || (voxel_coord->x > dose_ROI_x_max_CONST) ||
+-     (voxel_coord->y < dose_ROI_y_min_CONST) || (voxel_coord->y > dose_ROI_y_max_CONST) ||
+-     (voxel_coord->z < dose_ROI_z_min_CONST) || (voxel_coord->z > dose_ROI_z_max_CONST))
++  if((voxel_coord->x < par->dose_ROI_x_min) || (voxel_coord->x > par->dose_ROI_x_max) ||
++     (voxel_coord->y < par->dose_ROI_y_min) || (voxel_coord->y > par->dose_ROI_y_max) ||
++     (voxel_coord->z < par->dose_ROI_z_min) || (voxel_coord->z > par->dose_ROI_z_max))
+     {
+       return;   // -- Particle outside the ROI: return without tallying anything.
+     }
+ 
+   // -- Particle inside the ROI: tally Edep.
+-  register int DX = 1 + (int)(dose_ROI_x_max_CONST - dose_ROI_x_min_CONST);
+-  register int num_voxel = (int)(voxel_coord->x-dose_ROI_x_min_CONST) + ((int)(voxel_coord->y-dose_ROI_y_min_CONST))*DX + ((int)(voxel_coord->z-dose_ROI_z_min_CONST))*DX*(1 + (int)(dose_ROI_y_max_CONST-dose_ROI_y_min_CONST));
++  register int DX = 1 + (int)(par->dose_ROI_x_max - par->dose_ROI_x_min);
++  register int num_voxel = (int)(voxel_coord->x-par->dose_ROI_x_min) + ((int)(voxel_coord->y-par->dose_ROI_y_min))*DX + ((int)(voxel_coord->z-par->dose_ROI_z_min))*DX*(1 + (int)(par->dose_ROI_y_max-par->dose_ROI_y_min));
+   
+   atomicAdd(&voxels_Edep[num_voxel].x, __float2ull_rn((*Edep)*SCALE_eV) );    // Energy deposited at the voxel, scaled by the factor SCALE_eV and rounded.
+   atomicAdd(&voxels_Edep[num_voxel].y, __float2ull_rn((*Edep)*(*Edep)) );     // (not using SCALE_eV for std_dev to prevent overflow)           
+@@ -438,21 +464,21 @@ __device__ inline void tally_voxel_energy_deposition(float* Edep, short3* voxel_
+ //!       @param[in] seed   Current seed of the random number generator, requiered to sample the movement direction.
+ //!       @param[out] absvox   Set to <0 if primary particle will not cross the voxels, not changed otherwise (>0).
+ ////////////////////////////////////////////////////////////////////////////////
+-__device__ inline void source(float3* position, float3* direction, float* energy, int2* seed, unsigned int* absvox, struct source_struct* source_data_SHARED, struct detector_struct* detector_data_SHARED)
++__device__ inline void source(float3* position, float3* direction, float* energy, int2* seed, unsigned int* absvox, struct source_struct* source_data_SHARED, struct detector_struct* detector_data_SHARED, struct mcgpu_params* par)
+ {
+   // *** Sample the initial x-ray energy following the input energy spectrum using the Walker aliasing algorithm from PENELOPE:
+       // The following code is equivalent to calling the function "seeki_walker": int sampled_bin = seeki_walker(source_data_CONST.espc_cutoff, source_data_CONST.espc_alias, ranecu(seed), source_data_CONST.num_bins_espc);      
+   int sampled_bin;
+-  float RN = ranecu(seed) * source_energy_data_CONST.num_bins_espc;    // Find initial interval (array starting at 0):   
++  float RN = ranecu(seed) * par->source_energy_data.num_bins_espc;    // Find initial interval (array starting at 0):   
+   int int_part = __float2int_rd(RN);                          //   -- Integer part (round down)
+   float fraction_part = RN - ((float)int_part);                 //   -- Fractional part
+-  if (fraction_part < source_energy_data_CONST.espc_cutoff[int_part])  // Check if we are in the aliased part
++  if (fraction_part < par->source_energy_data.espc_cutoff[int_part])  // Check if we are in the aliased part
+     sampled_bin = int_part;                                     // Below the cutoff: return current value
+   else
+-    sampled_bin = (int)source_energy_data_CONST.espc_alias[int_part];  // Above the cutoff: return alias
++    sampled_bin = (int)par->source_energy_data.espc_alias[int_part];  // Above the cutoff: return alias
+   
+   // Linear interpolation of the final energy within the sampled energy bin:
+-  *energy = source_energy_data_CONST.espc[sampled_bin] + ranecu(seed) * (source_energy_data_CONST.espc[sampled_bin+1] - source_energy_data_CONST.espc[sampled_bin]);   
++  *energy = par->source_energy_data.espc[sampled_bin] + ranecu(seed) * (par->source_energy_data.espc[sampled_bin+1] - par->source_energy_data.espc[sampled_bin]);   
+ 
+ 
+ 
+@@ -538,7 +564,7 @@ __device__ inline void source(float3* position, float3* direction, float* energy
+ 
+ 
+   // *** Move the particle to the inside of the voxel bounding box:
+-  move_to_bbox(position, direction, absvox);
++  move_to_bbox(position, direction, absvox, par);
+ }
+ 
+ 
+@@ -565,7 +591,7 @@ __device__ inline void source(float3* position, float3* direction, float* energy
+ //!       @param[in] size_bbox    Global variable from structure voxel_data_CONST: size of the bounding box.
+ //!       @param[in] offset       Global variable from structure voxel_data_CONST: offset of the geometry in x, y, and z.
+ ////////////////////////////////////////////////////////////////////////////////
+-__device__ inline void move_to_bbox(float3* position, float3* direction, unsigned int* intersection_flag)
++__device__ inline void move_to_bbox(float3* position, float3* direction, unsigned int* intersection_flag, struct mcgpu_params* par)
+ {
+   float dist_y, dist_x, dist_z;
+ 
+@@ -573,19 +599,19 @@ __device__ inline void move_to_bbox(float3* position, float3* direction, unsigne
+   if ((direction->y) > EPS_SOURCE)   // Moving to +Y: check distance to y=0 plane
+   {
+     // Check Y=0 (bbox wall):
+-    if (position->y > voxel_data_CONST.offset.y)     //!!DBTv1.4!! Allowing a 3D offset of the voxelized geometry (default origin at lower back corner).
++    if (position->y > par->voxel_data.offset.y)     //!!DBTv1.4!! Allowing a 3D offset of the voxelized geometry (default origin at lower back corner).
+       dist_y = 0.0f;  // No intersection with this plane: particle inside or past the box  
+           // The actual distance would be negative but we set it to 0 bc we will not move the particle if no intersection exist.
+     else
+-      dist_y = EPS_SOURCE + (voxel_data_CONST.offset.y-position->y)/(direction->y);    // dist_y > 0 for sure in this case
++      dist_y = EPS_SOURCE + (par->voxel_data.offset.y-position->y)/(direction->y);    // dist_y > 0 for sure in this case
+   }
+   else if ((direction->y) < NEG_EPS_SOURCE)
+   {
+     // Check Y=voxel_data_CONST.size_bbox.y:
+-    if (position->y < (voxel_data_CONST.size_bbox.y + voxel_data_CONST.offset.y))
++    if (position->y < (par->voxel_data.size_bbox.y + par->voxel_data.offset.y))
+       dist_y = 0.0f;  // No intersection with this plane
+     else
+-      dist_y = EPS_SOURCE + (voxel_data_CONST.size_bbox.y + voxel_data_CONST.offset.y - position->y)/(direction->y);    // dist_y > 0 for sure in this case
++      dist_y = EPS_SOURCE + (par->voxel_data.size_bbox.y + par->voxel_data.offset.y - position->y)/(direction->y);    // dist_y > 0 for sure in this case
+   }
+   else   // (direction->y)~0
+     dist_y = NEG_INF;   // Particle moving parallel to the plane: no interaction possible (set impossible negative dist = -INFINITE)
+@@ -594,18 +620,18 @@ __device__ inline void move_to_bbox(float3* position, float3* direction, unsigne
+   if ((direction->x) > EPS_SOURCE)
+   {
+     // Check X=0:
+-    if (position->x > voxel_data_CONST.offset.x)
++    if (position->x > par->voxel_data.offset.x)
+       dist_x = 0.0f;
+     else  
+-      dist_x = EPS_SOURCE + (voxel_data_CONST.offset.x-position->x)/(direction->x);    // dist_x > 0 for sure in this case
++      dist_x = EPS_SOURCE + (par->voxel_data.offset.x-position->x)/(direction->x);    // dist_x > 0 for sure in this case
+   }
+   else if ((direction->x) < NEG_EPS_SOURCE)
+   {
+     // Check X=voxel_data_CONST.size_bbox.x:
+-    if (position->x < (voxel_data_CONST.size_bbox.x+voxel_data_CONST.offset.x))
++    if (position->x < (par->voxel_data.size_bbox.x+par->voxel_data.offset.x))
+       dist_x = 0.0f;
+     else  
+-      dist_x = EPS_SOURCE + (voxel_data_CONST.size_bbox.x + voxel_data_CONST.offset.x - position->x)/(direction->x);    // dist_x > 0 for sure in this case
++      dist_x = EPS_SOURCE + (par->voxel_data.size_bbox.x + par->voxel_data.offset.x - position->x)/(direction->x);    // dist_x > 0 for sure in this case
+   }
+   else
+     dist_x = NEG_INF;
+@@ -614,18 +640,18 @@ __device__ inline void move_to_bbox(float3* position, float3* direction, unsigne
+   if ((direction->z) > EPS_SOURCE)
+   {
+     // Check Z=0:
+-    if (position->z > voxel_data_CONST.offset.z)
++    if (position->z > par->voxel_data.offset.z)
+       dist_z = 0.0f;
+     else
+-      dist_z = EPS_SOURCE + (voxel_data_CONST.offset.z - position->z)/(direction->z);    // dist_z > 0 for sure in this case
++      dist_z = EPS_SOURCE + (par->voxel_data.offset.z - position->z)/(direction->z);    // dist_z > 0 for sure in this case
+   }
+   else if ((direction->z) < NEG_EPS_SOURCE)
+   {
+     // Check Z=voxel_data_CONST.size_bbox.z:
+-    if (position->z < (voxel_data_CONST.size_bbox.z+voxel_data_CONST.offset.z))
++    if (position->z < (par->voxel_data.size_bbox.z+par->voxel_data.offset.z))
+       dist_z = 0.0f;
+     else
+-      dist_z = EPS_SOURCE + (voxel_data_CONST.size_bbox.z + voxel_data_CONST.offset.z - position->z)/(direction->z);    // dist_z > 0 for sure in this case
++      dist_z = EPS_SOURCE + (par->voxel_data.size_bbox.z + par->voxel_data.offset.z - position->z)/(direction->z);    // dist_z > 0 for sure in this case
+   }
+   else
+     dist_z = NEG_INF;
+@@ -647,9 +673,9 @@ __device__ inline void move_to_bbox(float3* position, float3* direction, unsigne
+   float z = position->z + dist_z * direction->z;      
+   
+   // Check if the new position is outside the bbox. If not, return the moved location:
+-  if ( (x < voxel_data_CONST.offset.x) || (x > (voxel_data_CONST.size_bbox.x+voxel_data_CONST.offset.x)) || 
+-       (y < voxel_data_CONST.offset.y) || (y > (voxel_data_CONST.size_bbox.y+voxel_data_CONST.offset.y)) || 
+-       (z < voxel_data_CONST.offset.z) || (z > (voxel_data_CONST.size_bbox.z+voxel_data_CONST.offset.z)) )
++  if ( (x < par->voxel_data.offset.x) || (x > (par->voxel_data.size_bbox.x+par->voxel_data.offset.x)) || 
++       (y < par->voxel_data.offset.y) || (y > (par->voxel_data.size_bbox.y+par->voxel_data.offset.y)) || 
++       (z < par->voxel_data.offset.z) || (z > (par->voxel_data.size_bbox.z+par->voxel_data.offset.z)) )
+   {
+     (*intersection_flag) = FLAG_OUTSIDE_VOXELS;   // OLD: -111;  // Particle outside the bbox AND not pointing to the bbox: set absvox<0 to skip interaction sampling. Leave particle position at focal spot.
+   }
+@@ -852,25 +878,6 @@ __device__ inline double ranecu_double(int2* seed)
+ }
+ 
+ 
+-////////////////////////////////////////////////////////////////////////////////
+-__host__ inline double ranecu_double_CPU(int2* seed)
+-{
+-  int i1 = (int)(seed->x/53668);
+-  seed->x = 40014*(seed->x-i1*53668)-i1*12211;
+-
+-  int i2 = (int)(seed->y/52774);
+-  seed->y = 40692*(seed->y-i2*52774)-i2*3791;
+-
+-  if (seed->x < 0) seed->x += 2147483563;
+-  if (seed->y < 0) seed->y += 2147483399;
+-
+-  i2 = seed->x-seed->y;
+-  if (i2 < 1) i2 += 2147483562;
+-
+-  return ((double)(i2)*4.6566130573917692e-10);
+-}
+-
+-
+ ////////////////////////////////////////////////////////////////////////////////
+ //! Find the voxel that contains the current position.
+ //! Report the voxel absolute index and the x,y,z indices.
+@@ -882,16 +889,16 @@ __host__ inline double ranecu_double_CPU(int2* seed)
+ //!                 located (negative if position outside the voxel bbox).
+ //!
+ ////////////////////////////////////////////////////////////////////////////////
+-__device__ inline unsigned int locate_voxel(float3 p, short3* voxel_coord)
++__device__ inline unsigned int locate_voxel(float3 p, short3* voxel_coord, struct mcgpu_params* par)
+ {
+ 
+-  p.x -= voxel_data_CONST.offset.x;    // Translate the coordinate system to a reference where the voxel's lower back corner is at the origin
+-  p.y -= voxel_data_CONST.offset.y;
+-  p.z -= voxel_data_CONST.offset.z;
++  p.x -= par->voxel_data.offset.x;    // Translate the coordinate system to a reference where the voxel's lower back corner is at the origin
++  p.y -= par->voxel_data.offset.y;
++  p.z -= par->voxel_data.offset.z;
+   
+-    if ( (p.y < EPS) || (p.y > (voxel_data_CONST.size_bbox.y-EPS)) ||
+-         (p.x < EPS) || (p.x > (voxel_data_CONST.size_bbox.x-EPS)) ||
+-         (p.z < EPS) || (p.z > (voxel_data_CONST.size_bbox.z-EPS)) )
++    if ( (p.y < EPS) || (p.y > (par->voxel_data.size_bbox.y-EPS)) ||
++         (p.x < EPS) || (p.x > (par->voxel_data.size_bbox.x-EPS)) ||
++         (p.z < EPS) || (p.z > (par->voxel_data.size_bbox.z-EPS)) )
+   {
+     // -- Particle escaped the voxelized geometry:
+      return FLAG_OUTSIDE_VOXELS;      // OLD CODE:  return -1;       !!DBTv1.4!!
+@@ -902,15 +909,15 @@ __device__ inline unsigned int locate_voxel(float3 p, short3* voxel_coord)
+   //    (no need to use the CUDA function to convert float to integer rounding down (towards minus infinite): __float2int_rd)
+   
+   register int voxel_coord_x, voxel_coord_y, voxel_coord_z;
+-  voxel_coord_x = __float2int_rd(p.x * voxel_data_CONST.inv_voxel_size.x);  
+-  voxel_coord_y = __float2int_rd(p.y * voxel_data_CONST.inv_voxel_size.y);
+-  voxel_coord_z = __float2int_rd(p.z * voxel_data_CONST.inv_voxel_size.z);  
++  voxel_coord_x = __float2int_rd(p.x * par->voxel_data.inv_voxel_size.x);  
++  voxel_coord_y = __float2int_rd(p.y * par->voxel_data.inv_voxel_size.y);
++  voxel_coord_z = __float2int_rd(p.z * par->voxel_data.inv_voxel_size.z);  
+   
+   voxel_coord->x = (short int) voxel_coord_x;  // Output the voxel coordinates as short int (2 bytes) instead of int (4 bytes) to save registers; avoid type castings in the calculation of the return value.
+   voxel_coord->y = (short int) voxel_coord_y;
+   voxel_coord->z = (short int) voxel_coord_z;
+   
+-  return ((unsigned int)(voxel_coord_x + voxel_coord_y*(voxel_data_CONST.num_voxels.x)) + ((unsigned int)voxel_coord_z)*(voxel_data_CONST.num_voxels.x)*(voxel_data_CONST.num_voxels.y));
++  return ((unsigned int)(voxel_coord_x + voxel_coord_y*(par->voxel_data.num_voxels.x)) + ((unsigned int)voxel_coord_z)*(par->voxel_data.num_voxels.x)*(par->voxel_data.num_voxels.y));
+ }
+ 
+ 
+@@ -1580,21 +1587,6 @@ __device__ inline void gausspdf(float *g1, float *g2, int2 *seed)
+ }
+ 
+ 
+-inline void gausspdf_double_CPU(double *g1, double *g2, int2 *seed)
+-{
+-  double x,y,u;
+-  do
+-  {
+-    x = 1.0-2.0*ranecu_double_CPU(seed);
+-    y = 1.0-2.0*ranecu_double_CPU(seed);
+-    u = x*x+y*y;
+-  } while ((u>=1.0)||(u<1.0e-10));    // Reject point and repeat
+-  double s = sqrt(-2.0*log(u)/u);
+-  *g1 = x*s;     // First Gaussian-distributed random variable
+-  *g2 = y*s;     // Second independent Gaussian-distributed random variable
+-}
+-
+-
+ 
+ // ////////////////////////////////////////////////////////////////////////////////
+ // //!    Return a random value with a Gaussian PDF.                  
+@@ -1809,16 +1801,16 @@ __device__ inline float antiscatter_grid_transmission_prob(float3* position, flo
+ //!  @param[in] voxel_data_CONST.offset  Global variable with the location of the lower walls of the complete voxelized geometry
+ //!  @return  Material number found at the input position (composition of the tree leaf in that point)
+ ////////////////////////////////////////////////////////////////////////////////
+-__device__ int find_material_bitree(const float3* position, char* bitree, const int bitree_root_index, short3* voxel_coord)      // !!bitree!! v1.5b
++__device__ int find_material_bitree(const float3* position, char* bitree, const int bitree_root_index, short3* voxel_coord, struct mcgpu_params* par)      // !!bitree!! v1.5b
+ {
+   // -- Define variable used during the tree traversal:
+   int bitree_node=0, node=0;    // Binary tree node index for the current coarse voxel
+   int3 node_width;
+-  node_width.x = voxel_data_CONST.num_voxels_coarse.x; node_width.y = voxel_data_CONST.num_voxels_coarse.y; node_width.z = voxel_data_CONST.num_voxels_coarse.z;
++  node_width.x = par->voxel_data.num_voxels_coarse.x; node_width.y = par->voxel_data.num_voxels_coarse.y; node_width.z = par->voxel_data.num_voxels_coarse.z;
+   float3 node_lower_wall;
+-  node_lower_wall.x = voxel_coord->x*voxel_data_CONST.voxel_size.x + voxel_data_CONST.offset.x;   // Init lower bound walls in x,y,z
+-  node_lower_wall.y = voxel_coord->y*voxel_data_CONST.voxel_size.y + voxel_data_CONST.offset.y; 
+-  node_lower_wall.z = voxel_coord->z*voxel_data_CONST.voxel_size.z + voxel_data_CONST.offset.z;
++  node_lower_wall.x = voxel_coord->x*par->voxel_data.voxel_size.x + par->voxel_data.offset.x;   // Init lower bound walls in x,y,z
++  node_lower_wall.y = voxel_coord->y*par->voxel_data.voxel_size.y + par->voxel_data.offset.y; 
++  node_lower_wall.z = voxel_coord->z*par->voxel_data.voxel_size.z + par->voxel_data.offset.z;
+ 
+ 
+   // -- Recursively traverse the tree (from the root node) until we get a final node (positive bitree value).
+@@ -1837,7 +1829,7 @@ __device__ int find_material_bitree(const float3* position, char* bitree, const
+     {
+       int width_2nd = node_width.x/2;
+       node_width.x = node_width.x - width_2nd;  // Integer length of the first node: +1 longer than the second if distance is odd
+-      float splitting_plane = node_lower_wall.x + node_width.x*voxel_data_CONST.voxel_size_HiRes.x;     // Using the original high res voxel size to determine the location of the splitting plane
++      float splitting_plane = node_lower_wall.x + node_width.x*par->voxel_data.voxel_size_HiRes.x;     // Using the original high res voxel size to determine the location of the splitting plane
+       // Check in which side of the middle plane the current position is located:
+       if (position->x < splitting_plane)   
+       {
+@@ -1864,7 +1856,7 @@ __device__ int find_material_bitree(const float3* position, char* bitree, const
+     {    
+       int width_2nd = node_width.y/2;
+       node_width.y = node_width.y - width_2nd;
+-      float splitting_plane = node_lower_wall.y + node_width.y*voxel_data_CONST.voxel_size_HiRes.y;   
++      float splitting_plane = node_lower_wall.y + node_width.y*par->voxel_data.voxel_size_HiRes.y;   
+       if (position->y < splitting_plane)  
+       {
+         node++;
+@@ -1888,7 +1880,7 @@ __device__ int find_material_bitree(const float3* position, char* bitree, const
+     {        
+       int width_2nd = node_width.z/2;
+       node_width.z = node_width.z - width_2nd;
+-      float splitting_plane = node_lower_wall.z + node_width.z*voxel_data_CONST.voxel_size_HiRes.z;
++      float splitting_plane = node_lower_wall.z + node_width.z*par->voxel_data.voxel_size_HiRes.z;
+       if (position->z < splitting_plane)
+       {
+         node++;
+diff --git a/MC-GPU_v1.5b.cu b/MC-GPU_v1.5b.cu
+index 475d69b..c4fdf72 100644
+--- a/MC-GPU_v1.5b.cu
++++ b/MC-GPU_v1.5b.cu
+@@ -369,6 +369,11 @@
+ // *** Include the computing kernel:
+ #include <MC-GPU_kernel_v1.5b.cu>
+ 
++// *** MODIFIED VERSION of the file in https://github.com/DIDSR/VICTRE_MCGPU (revision 30b5e66cf5471101c6d584b5d1dbb11b9c242703):
++//     the functions of mcgpu_paths.h can replace the launch of the kernel "track_particles" by other tracking paths,
++//     measure the wall-clock time of the launch and report a checksum of the integer tallies.
++#include "mcgpu_paths.h"
++
+ 
+ ////////////////////////////////////////////////////////////////////////////////
+ //!  Main program of MC-GPU: initialize the simulation environment, launch the GPU 
+@@ -775,6 +780,30 @@ int main(int argc, char **argv)
+         materials_dose, &materials_dose_device, flag_material_dose, &seed_input_device, &seed_input, (num_projections+1));
+   
+   // !!DBTv1.4!! Allocate space for one extra projection (num_projections+1) for case flag_simulateMammoAfterDBT==true      !!DBTv1.4!!
++
++  // -- Parameters of the alternative tracking paths: the device arrays and the data that "track_particles" reads from constant and shared memory.
++  struct mcgpu_params tracking_params;
++  memset(&tracking_params, 0, sizeof(struct mcgpu_params));
++  tracking_params.image = image_device;
++  tracking_params.voxels_Edep = voxels_Edep_device;
++  tracking_params.voxel_mat_dens = voxel_mat_dens_device;
++  tracking_params.bitree = bitree_device;
++  tracking_params.mfp_Woodcock_table = mfp_Woodcock_table_device;
++  tracking_params.mfp_table_a = mfp_table_a_device;
++  tracking_params.mfp_table_b = mfp_table_b_device;
++  tracking_params.rayleigh_table = rayleigh_table_device;
++  tracking_params.materials_dose = materials_dose_device;
++  tracking_params.seed_input_device = seed_input_device;
++  tracking_params.dose_ROI_x_min = dose_ROI_x_min;  tracking_params.dose_ROI_x_max = dose_ROI_x_max;
++  tracking_params.dose_ROI_y_min = dose_ROI_y_min;  tracking_params.dose_ROI_y_max = dose_ROI_y_max;
++  tracking_params.dose_ROI_z_min = dose_ROI_z_min;  tracking_params.dose_ROI_z_max = dose_ROI_z_max;
++  memcpy(tracking_params.density_LUT, density_LUT, MAX_MATERIALS*sizeof(float));
++  tracking_params.mfp_table_data = mfp_table_data;
++  tracking_params.voxel_data = voxel_data;
++  tracking_params.source_energy_data = source_energy_data;
++  tracking_params.compton_table = compton_table;
++  mcgpu_path_init();
++  MAIN_THREAD printf("       ==> Tracking path: %s\n", mcgpu_path_name());
+   
+   
+ 
+@@ -923,6 +952,7 @@ int main(int argc, char **argv)
+       clock_kernel = clock();
+       
+       // -- Launch Monte Carlo simulation kernel for the speed test:
++      if (!mcgpu_path_launch(&tracking_params, num_blocks_speed_test, num_threads_per_block, histories_per_thread, &source_data[num_p], &detector_data[num_p]))
+       track_particles<<<blocks_speed_test,threads_speed_test>>>(histories_per_thread, (short int)num_p, seed_input_device, image_device, voxels_Edep_device, voxel_mat_dens_device, bitree_device, mfp_Woodcock_table_device, mfp_table_a_device, mfp_table_b_device, rayleigh_table_device, compton_table_device, detector_data_device, source_data_device, materials_dose_device);
+       
+       
+@@ -1045,9 +1075,11 @@ int main(int argc, char **argv)
+     dim3 threads(num_threads_per_block, 1); 
+     
+     clock_kernel = clock();
++    double wall_time_launch = mcgpu_wall_time();
+ 
+     
+     // *** Execute the x-ray transport kernel in the GPU ***
++    if (!mcgpu_path_launch(&tracking_params, total_threads_blocks, num_threads_per_block, histories_per_thread, &source_data[num_p], &detector_data[num_p]))
+     track_particles<<<blocks,threads>>>(histories_per_thread, (short int)num_p, seed_input_device, image_device, voxels_Edep_device, voxel_mat_dens_device, bitree_device, mfp_Woodcock_table_device, mfp_table_a_device, mfp_table_b_device, rayleigh_table_device, compton_table_device, detector_data_device, source_data_device, materials_dose_device);
+     
+ 
+@@ -1084,6 +1116,7 @@ int main(int argc, char **argv)
+     fflush(stdout);
+     cudaDeviceSynchronize();    // Force the runtime to wait until the GPU kernel is completed
+     getLastCudaError("\n\n !!Kernel execution failed while simulating particle tracks!! ");  // Check if kernel execution generated any error
++    wall_time_launch = mcgpu_wall_time() - wall_time_launch;
+ 
+     float real_GPU_speed = total_histories_current_kernel_float/(float(clock()-clock_kernel)/CLOCKS_PER_SEC);  // GPU speed for all the image simulation, not just the speed test.
+ 
+@@ -1095,6 +1128,8 @@ int main(int argc, char **argv)
+     // Get current time and calculate execution time in the MC loop:
+     time_elapsed_MC_loop = ((double)(clock()-clock_start))/CLOCKS_PER_SEC;       
+     time_total_MC_simulation += time_elapsed_MC_loop;   // Count total time (in seconds).
++    MAIN_THREAD printf("\n        ==> Tracking path %s: wall-clock time of the launch [s] = %.4f\n", mcgpu_path_name(), wall_time_launch);
++    MAIN_THREAD mcgpu_report_tally("image", num_p, image, image_bytes);
+         //  printf("\n    -- MONTE CARLO LOOP finished: time tallied in MAIN program: %.3f s\n\n", time_elapsed_MC_loop);
+         
+ 
+@@ -1239,7 +1274,10 @@ int main(int argc, char **argv)
+   }
+   
+   if (flag_material_dose==1)
++  {
+     checkCudaErrors( cudaMemcpy( materials_dose, materials_dose_device, MAX_MATERIALS*sizeof(ulonglong2), cudaMemcpyDeviceToHost) );  // Copy materials dose results to host, if tally enabled in input file.   !!tally_materials_dose!!
++    mcgpu_report_tally("materials_dose", -1, materials_dose, MAX_MATERIALS*sizeof(ulonglong2));
++  }
+ 
+   // -- Clean up GPU device memory:
+   clock_kernel = clock();    
+@@ -1250,6 +1288,7 @@ int main(int argc, char **argv)
+   cudaFree(mfp_table_a_device);
+   cudaFree(mfp_table_b_device);
+   cudaFree(voxels_Edep_device);
++  mcgpu_path_finish();
+   checkCudaErrors(cudaDeviceReset());
+ 
+   MAIN_THREAD printf("       ==> CUDA: Time freeing the device memory and ending the GPU threads: %.6f s\n", float(clock()-clock_kernel)/CLOCKS_PER_SEC);
+@@ -2968,19 +3007,25 @@ void init_CUDA_device( int* gpu_id, int myID, int numprocs,
+   printf("\n       ==> CUDA: %d CUDA enabled GPU detected! Using device #%d: \"%s\"\n", deviceCount, (*gpu_id), deviceProp.name);    
+ #endif
+   printf("                 Compute capability: %d.%d, Number multiprocessors: %d\n", deviceProp.major, deviceProp.minor, deviceProp.multiProcessorCount);
++#if CUDART_VERSION < 13000
+   printf("                 Clock rate: %.2f GHz, Global memory: %.3f Mbyte, Constant memory: %.2f kbyte\n", deviceProp.clockRate*1.0e-6f, deviceProp.totalGlobalMem/(1024.f*1024.f), deviceProp.totalConstMem/1024.f);
++#else   // (cudaDeviceProp has no members clockRate and kernelExecTimeoutEnabled from CUDA 13 on.)
++  printf("                 Global memory: %.3f Mbyte, Constant memory: %.2f kbyte\n", deviceProp.totalGlobalMem/(1024.f*1024.f), deviceProp.totalConstMem/1024.f);
++#endif
+   printf("                 Shared memory per block: %.2f kbyte, Registers per block: %.2f kbyte\n", deviceProp.sharedMemPerBlock/1024.f, deviceProp.regsPerBlock/1024.f);
+   int driverVersion = 0, runtimeVersion = 0;  
+   cudaDriverGetVersion(&driverVersion);
+   cudaRuntimeGetVersion(&runtimeVersion);
+   printf("                 CUDA Driver Version: %d.%d, Runtime Version: %d.%d\n\n", driverVersion/1000, driverVersion%100, runtimeVersion/1000, runtimeVersion%100);
+ 
++#if CUDART_VERSION < 13000
+   if (0!=deviceProp.kernelExecTimeoutEnabled)
+   {
+     printf("\n\n\n   !!WARNING!! The selected GPU is connected to a display and therefore CUDA driver will limit the kernel run time to 5 seconds and the simulation will likely fail!!\n");
+     printf( "              You can fix this by executing the simulation in a different GPU (select number in the input file) or by turning off the window manager and using the text-only Linux shell.\n\n\n");
+     // exit(-1);
+   }    
++#endif
+ 
+   fflush(stdout);
+   
+@@ -3143,7 +3188,11 @@ int guestimate_GPU_performance(int gpu_id)
+   // DISCONTINUED CUDA FUNCTION! float num_cores       = (float) _ConvertSMVer2Cores(deviceProp.major, deviceProp.minor) * deviceProp.multiProcessorCount;
+   float num_cores_aprox = 128 * deviceProp.multiProcessorCount;   // I can't get the exact number of cores anymore; assume 128 per multiprocessor
+   float comp_capability = (float) deviceProp.major;
++#if CUDART_VERSION < 13000
+   float frequency       = deviceProp.clockRate*1.0e-6f;
++#else
++  float frequency       = 1.0f;   // [GHz] Clock rate not available from CUDA 13 on: assume 1 GHz.
++#endif
+   
+   int guestimated_value = (int)(0.5f*num_cores_aprox*frequency*comp_capability + 64.0f);
+   return min_value(guestimated_value, 1024);     // Limit the returned number of blocks to prevent too long speed tests   !!DBT!!
+diff --git a/MC-GPU_v1.5b.h b/MC-GPU_v1.5b.h
+index 1e2bd92..ab0e8f7 100644
+--- a/MC-GPU_v1.5b.h
++++ b/MC-GPU_v1.5b.h
+@@ -37,6 +37,12 @@
+ //!                     @author  Andreu Badal (Andreu.Badal-Soler{at}fda.hhs.gov)
+ //!                     @date    2018/01/01
+ //
++// ** MODIFIED VERSION ** of the file in https://github.com/DIDSR/VICTRE_MCGPU, revision
++// 30b5e66cf5471101c6d584b5d1dbb11b9c242703: the helper headers of the NVIDIA CUDA samples
++// are replaced by the three helpers that the program uses, and a file that defines
++// MCGPU_STRUCTURES_ONLY before including this header receives only the constants and the
++// structure declarations.
++//
+ ////////////////////////////////////////////////////////////////////////////////
+ 
+ 
+@@ -112,14 +118,22 @@
+ 
+ // Include CUDA runtime and helper functions:
+ #include <cuda_runtime.h>
+-#include <helper_functions.h>
+-#include <helper_cuda.h>
+ #include <vector_types.h>
+ 
++// Helpers of the NVIDIA CUDA samples headers (helper_cuda.h) used by the program, written with CUDA runtime calls:
++//! Stop the program if a CUDA runtime call returns an error.
++#define checkCudaErrors(call) do { cudaError_t cuda_error_ = (call); if (cuda_error_ != cudaSuccess) { fprintf(stderr, "CUDA error at %s:%d: \"%s\" returned %d (%s)\n", __FILE__, __LINE__, #call, (int)cuda_error_, cudaGetErrorString(cuda_error_)); exit(EXIT_FAILURE); } } while (0)
++//! Stop the program if an earlier CUDA runtime call or kernel launch left an error.
++#define getLastCudaError(message) do { cudaError_t cuda_error_ = cudaGetLastError(); if (cuda_error_ != cudaSuccess) { fprintf(stderr, "%s:%d: %s: %d (%s)\n", __FILE__, __LINE__, message, (int)cuda_error_, cudaGetErrorString(cuda_error_)); exit(EXIT_FAILURE); } } while (0)
++//! Device used when the GPU number of the input file does not exist: the first one.
++static inline int gpuGetMaxGflopsDeviceId() { return 0; }
++
+ 
++#ifndef MCGPU_STRUCTURES_ONLY
+ float density_LUT[MAX_MATERIALS];                     // Storing the material densities (nominal or user-input) in a global array in CPU and in constant memory in GPU
+ int voxelId[256];                                     // Storing the voxel-to-material conversion table in a global array.
+ __constant__ float density_LUT_CONST[MAX_MATERIALS];  // Density look-up table in GPU constant memory
++#endif
+ 
+ 
+ // - Definition of the vector structures used in the GPU for CPU use:
+@@ -259,6 +273,8 @@ rayleigh_struct
+ 
+ 
+ 
++#ifndef MCGPU_STRUCTURES_ONLY
++
+ //// *** HOST FUNCTIONS *** ////
+ 
+ void read_input(int argc, char** argv, int myID, unsigned long long int* total_histories, int* gpu_id, int* seed_input, int* num_threads_per_block, int* histories_per_thread, struct detector_struct* detector_data, unsigned long long int** image_ptr, int* image_bytes, struct source_struct* source_data, struct source_energy_struct* source_energy_data, struct voxel_struct* voxel_data, char* file_name_voxels, char file_name_materials[MAX_MATERIALS][250], char* file_name_output, char* file_name_espc, int* num_projections, ulonglong2** voxels_Edep_ptr, int* voxels_Edep_bytes, char* file_dose_output, short int* dose_ROI_x_min, short int* dose_ROI_x_max, short int* dose_ROI_y_min, short int* dose_ROI_y_max, short int* dose_ROI_z_min, short int* dose_ROI_z_max, double* SRotAxisD, double* translation_helical, int* flag_material_dose, bool* flag_simulateMammoAfterDBT, bool* flag_detectorFixed);
+@@ -349,6 +365,7 @@ inline void multiply_3x3(float *m_out, float *m, float *n);
+ __device__ float antiscatter_grid_transmission_prob(float3* position, float3* direction, struct detector_struct* detector_data);
+ __device__ int find_material_bitree(const float3* position, char* bitree, const int bitree_root_index, short3* voxel_coord);
+ 
++#endif   // [MCGPU_STRUCTURES_ONLY]
+ 
+ // -- END OF THE "ifndef MCGPU_H_" statement:
+ #endif

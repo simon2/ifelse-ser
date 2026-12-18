@@ -1,0 +1,63 @@
+diff --git a/src/CycleTracking.cc b/src/CycleTracking.cc
+index c401cd7..449e51f 100644
+--- a/src/CycleTracking.cc
++++ b/src/CycleTracking.cc
+@@ -54,6 +54,12 @@ void CycleTrackingFunction( MonteCarlo *monteCarlo, MC_Particle &mc_particle, in
+ 
+         mc_particle.num_segments += 1.;  /* Track the number of segments this particle has
+                                             undergone this cycle on all processes. */
++#ifdef QS_REORDER_HOOK
++        QS_REORDER_HOOK(segment_outcome);
++#endif
++#ifdef QS_SEGMENT_EVENT_HOOK
++        QS_SEGMENT_EVENT_HOOK(segment_outcome, keepTrackingThisParticle);
++#else
+         switch (segment_outcome) {
+         case MC_Segment_Outcome_type::Collision:
+             {
+@@ -114,6 +120,7 @@ void CycleTrackingFunction( MonteCarlo *monteCarlo, MC_Particle &mc_particle, in
+            qs_assert(false);
+            break;  // should this be an error
+         }
++#endif
+     
+     } while ( keepTrackingThisParticle );
+ }
+diff --git a/src/Makefile b/src/Makefile
+index 5867c98..6a55906 100644
+--- a/src/Makefile
++++ b/src/Makefile
+@@ -330,6 +330,7 @@ SOURCES= \
+     initMC.cc \
+     main.cc \
+     parseUtils.cc \
++    qs_optix.cc \
+     utils.cc \
+     utilsMpi.cc 
+ 
+diff --git a/src/main.cc b/src/main.cc
+index 765ef62..65e54e3 100644
+--- a/src/main.cc
++++ b/src/main.cc
+@@ -17,6 +17,7 @@
+ #include "SendQueue.hh"
+ #include "NVTX_Range.hh"
+ #include "cudaUtils.hh"
++#include "qs_optix.hh"
+ #include "cudaFunctions.hh"
+ #include "qs_assert.hh"
+ #include "CycleTracking.hh"
+@@ -190,7 +191,12 @@ void cycleTracking(MonteCarlo *monteCarlo)
+                           
+                           //Call Cycle Tracking Kernel
+                           if( runKernel )
+-                             CycleTrackingKernel<<<grid, block >>>( monteCarlo, numParticles, processingVault, processedVault );
++                          {
++                             if( qs_optix::enabled() )
++                                qs_optix::launch( monteCarlo, numParticles, processingVault, processedVault );
++                             else
++                                CycleTrackingKernel<<<grid, block >>>( monteCarlo, numParticles, processingVault, processedVault );
++                          }
+                           
+                           //Synchronize the stream so that memory is copied back before we begin MPI section
+                           gpuPeekAtLastError();
